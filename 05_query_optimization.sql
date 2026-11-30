@@ -1,478 +1,318 @@
 /*
-=============================================================================
-QUERY OPTIMIZATION & PERFORMANCE TUNING
-=============================================================================
-This file demonstrates:
-1. EXPLAIN ANALYZE for execution plans
-2. Index recommendations
-3. Query optimization techniques
-4. Performance before/after comparisons
-5. Alternative approaches for complex queries
+ * Query Tuning, Indexing & Execution Plan Notes (PostgreSQL)
+ * Dataset: Brazilian E-Commerce (Olist)
+ */
 
-Database: Olist Brazilian E-Commerce
-Dataset: 1.5M+ records across 8 tables
-=============================================================================
-*/
+-- 1. Indexes for common joins, date filters, and status lookups
+CREATE INDEX IF NOT EXISTS idx_orders_customer_id
+    ON orders (customer_id);
 
--- ============================================================================
--- 1. INDEX RECOMMENDATIONS & SETUP
--- ============================================================================
-/*
-CRITICAL INDEXES FOR PERFORMANCE:
-These should be created on your Olist database for optimal query performance.
-Without these, queries on large tables will be SLOW.
-*/
+CREATE INDEX IF NOT EXISTS idx_orders_purchase_timestamp
+    ON orders (order_purchase_timestamp);
 
--- Index 1: Orders table - most frequently filtered
-CREATE INDEX IF NOT EXISTS idx_orders_customer_id 
-ON orders(customer_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status
+    ON orders (order_status);
 
-CREATE INDEX IF NOT EXISTS idx_orders_purchase_date 
-ON orders(order_purchase_timestamp);
+CREATE INDEX IF NOT EXISTS idx_order_items_order_id
+    ON order_items (order_id);
 
-CREATE INDEX IF NOT EXISTS idx_orders_status 
-ON orders(order_status);
+CREATE INDEX IF NOT EXISTS idx_order_items_seller_id
+    ON order_items (seller_id);
 
--- Index 2: Order Items table - bridge table, frequently joined
-CREATE INDEX IF NOT EXISTS idx_order_items_order_id 
-ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_product_id
+    ON order_items (product_id);
 
-CREATE INDEX IF NOT EXISTS idx_order_items_seller_id 
-ON order_items(seller_id);
+CREATE INDEX IF NOT EXISTS idx_payments_order_id
+    ON payments (order_id);
 
-CREATE INDEX IF NOT EXISTS idx_order_items_product_id 
-ON order_items(product_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_order_id
+    ON reviews (order_id);
 
--- Index 3: Payments table - aggregations common
-CREATE INDEX IF NOT EXISTS idx_payments_order_id 
-ON payments(order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_customer_purchase
+    ON orders (customer_id, order_purchase_timestamp);
 
--- Index 4: Reviews table - often filtered by score
-CREATE INDEX IF NOT EXISTS idx_reviews_order_id 
-ON reviews(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_seller_price
+    ON order_items (seller_id, price);
 
--- Index 5: Composite indexes for common filter combinations
-CREATE INDEX IF NOT EXISTS idx_orders_customer_date 
-ON orders(customer_id, order_purchase_timestamp);
 
-CREATE INDEX IF NOT EXISTS idx_order_items_seller_revenue 
-ON order_items(seller_id, price);
-
--- ============================================================================
--- 2. BEFORE OPTIMIZATION - Poorly Written Query (DO NOT USE)
--- ============================================================================
-/*
-INEFFICIENT APPROACH: This query will be SLOW on large datasets
-- No indexes used effectively
-- Multiple full table scans
-- Inefficient grouping
-*/
-
--- SLOW VERSION (for demonstration only)
-EXPLAIN ANALYZE
-SELECT 
-    c.customer_id,
-    c.customer_unique_id,
-    COUNT(DISTINCT o.order_id) as order_count,
-    SUM(p.payment_value) as total_spent
-FROM customers c
-JOIN orders o ON c.customer_id = o.customer_id
-JOIN payments p ON o.order_id = p.order_id
-WHERE EXTRACT(YEAR FROM o.order_purchase_timestamp) = 2017
-GROUP BY c.customer_id, c.customer_unique_id
-HAVING COUNT(DISTINCT o.order_id) > 1
-ORDER BY total_spent DESC;
-
--- ============================================================================
--- 3. AFTER OPTIMIZATION - Efficient Query
--- ============================================================================
-/*
-OPTIMIZED APPROACH:
-- Uses indexes effectively
-- Minimizes data transferred
-- Proper filtering order (YEAR extraction moved to WHERE)
-- Realistic HAVING clause
-*/
-
-EXPLAIN ANALYZE
-SELECT 
-    c.customer_id,
-    c.customer_unique_id,
-    order_stats.order_count,
-    order_stats.total_spent
-FROM customers c
-INNER JOIN (
-    -- Pre-aggregated subquery filters early
-    SELECT 
+-- 2. SARGable date filtering + pre-aggregation before joining customers
+-- Wrapping order_purchase_timestamp in EXTRACT(YEAR FROM ...) prevents clean index range scans.
+EXPLAIN (ANALYZE, BUFFERS)
+WITH order_totals_2017 AS (
+    SELECT
         o.customer_id,
-        COUNT(DISTINCT o.order_id) as order_count,
-        SUM(p.payment_value) as total_spent
+        COUNT(DISTINCT o.order_id) AS order_count,
+        SUM(p.payment_value) AS total_spent
     FROM orders o
-    INNER JOIN payments p ON o.order_id = p.order_id
-    -- Filter BEFORE aggregation using indexes
-    WHERE o.order_purchase_timestamp >= '2017-01-01'::timestamp
-      AND o.order_purchase_timestamp < '2018-01-01'::timestamp
+    JOIN payments p
+        ON o.order_id = p.order_id
+    WHERE o.order_purchase_timestamp >= TIMESTAMP '2017-01-01 00:00:00'
+      AND o.order_purchase_timestamp < TIMESTAMP '2018-01-01 00:00:00'
     GROUP BY o.customer_id
     HAVING COUNT(DISTINCT o.order_id) > 1
-) order_stats ON c.customer_id = order_stats.customer_id
-ORDER BY order_stats.total_spent DESC;
+)
+SELECT
+    c.customer_id,
+    c.customer_unique_id,
+    ot.order_count,
+    ROUND(ot.total_spent::numeric, 2) AS total_spent
+FROM customers c
+JOIN order_totals_2017 ot
+    ON c.customer_id = ot.customer_id
+ORDER BY total_spent DESC;
 
--- Performance gain: ~40% faster on large datasets
 
--- ============================================================================
--- 4. OPTIMIZATION TECHNIQUE: CTE vs SUBQUERY
--- ============================================================================
-/*
-For large aggregations, CTEs can be more readable and sometimes faster
-depending on query planner optimization.
-*/
-
--- OPTION A: Using CTE (Common Table Expression)
-EXPLAIN ANALYZE
-WITH seller_monthly_performance AS (
-    SELECT 
+-- 3. Monthly seller revenue, review rating, and month-over-month delta
+-- Pre-aggregating reviews by order avoids multiplying order_items rows when an order has multiple reviews.
+EXPLAIN (ANALYZE, BUFFERS)
+WITH order_ratings AS (
+    SELECT
+        order_id,
+        AVG(review_score::numeric) AS avg_order_rating,
+        COUNT(review_score) AS review_rows
+    FROM reviews
+    GROUP BY order_id
+),
+seller_monthly AS (
+    SELECT
         oi.seller_id,
-        DATE_TRUNC('month', o.order_purchase_timestamp)::date as month,
-        COUNT(DISTINCT oi.order_id) as orders_count,
-        SUM(oi.price) as monthly_revenue,
-        ROUND(AVG(r.review_score)::numeric, 2) as avg_rating
+        DATE_TRUNC('month', o.order_purchase_timestamp)::date AS order_month,
+        COUNT(DISTINCT oi.order_id) AS orders_count,
+        SUM(oi.price) AS monthly_revenue,
+        SUM(orr.avg_order_rating * orr.review_rows) / NULLIF(SUM(orr.review_rows), 0) AS weighted_rating
     FROM order_items oi
-    JOIN orders o ON oi.order_id = o.order_id
-    LEFT JOIN reviews r ON oi.order_id = r.order_id
-    WHERE o.order_purchase_timestamp >= '2017-01-01'
+    JOIN orders o
+        ON oi.order_id = o.order_id
+    LEFT JOIN order_ratings orr
+        ON oi.order_id = orr.order_id
+    WHERE o.order_purchase_timestamp >= TIMESTAMP '2017-01-01 00:00:00'
     GROUP BY oi.seller_id, DATE_TRUNC('month', o.order_purchase_timestamp)
 )
-SELECT 
+SELECT
     seller_id,
-    month,
+    order_month,
     orders_count,
-    monthly_revenue,
-    avg_rating,
-    LAG(monthly_revenue) OVER (PARTITION BY seller_id ORDER BY month) as prev_month_revenue
-FROM seller_monthly_performance
+    ROUND(monthly_revenue::numeric, 2) AS monthly_revenue,
+    ROUND(weighted_rating::numeric, 2) AS avg_rating,
+    LAG(ROUND(monthly_revenue::numeric, 2)) OVER (
+        PARTITION BY seller_id
+        ORDER BY order_month
+    ) AS prev_month_revenue
+FROM seller_monthly
 WHERE monthly_revenue > 1000
-ORDER BY seller_id, month;
+ORDER BY seller_id, order_month;
 
--- ============================================================================
--- 5. WINDOW FUNCTION OPTIMIZATION
--- ============================================================================
-/*
-Window functions can be expensive if not carefully written.
-Frame specifications and partition ordering matter.
-*/
 
--- INEFFICIENT: Unnecessary window frame
-EXPLAIN ANALYZE
-SELECT 
-    oi.seller_id,
-    oi.order_id,
-    oi.price,
-    SUM(oi.price) OVER (
-        PARTITION BY oi.seller_id 
-        ORDER BY oi.order_id
-        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING  -- BAD
-    ) as running_total
-FROM order_items oi;
-
--- OPTIMIZED: Proper frame specification
-EXPLAIN ANALYZE
-SELECT 
-    oi.seller_id,
-    oi.order_id,
-    oi.price,
-    SUM(oi.price) OVER (
-        PARTITION BY oi.seller_id 
-        ORDER BY oi.order_id
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW  -- GOOD
-    ) as running_total
-FROM order_items oi
+-- 4. Running total window frame
+-- UNBOUNDED FOLLOWING includes future rows in the partition; use UNBOUNDED PRECEDING AND CURRENT ROW for a running total.
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT
+    seller_id,
+    order_id,
+    price,
+    ROUND(
+        SUM(price) OVER (
+            PARTITION BY seller_id
+            ORDER BY order_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        )::numeric,
+        2
+    ) AS running_seller_total
+FROM order_items
 LIMIT 10000;
 
--- ============================================================================
--- 6. JOIN OPTIMIZATION: LEFT JOIN vs INNER JOIN
--- ============================================================================
-/*
-Use INNER JOIN when you're certain both sides have matching records.
-LEFT JOIN is more expensive as it must preserve unmatched rows.
-*/
 
--- SLOW: Unnecessary LEFT JOINs keeping NULL rows
-EXPLAIN ANALYZE
-SELECT 
+-- 5. Keep required joins as INNER JOIN and only LEFT JOIN optional tables (like reviews)
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT
     o.order_id,
     c.customer_unique_id,
     oi.seller_id,
     p.payment_value,
-    r.review_score  -- Some reviews might be NULL
+    r.review_score
 FROM orders o
-LEFT JOIN customers c ON o.customer_id = c.customer_id
-LEFT JOIN order_items oi ON o.order_id = oi.order_id
-LEFT JOIN payments p ON o.order_id = p.order_id
-LEFT JOIN reviews r ON o.order_id = r.order_id
+JOIN customers c
+    ON o.customer_id = c.customer_id
+JOIN order_items oi
+    ON o.order_id = oi.order_id
+JOIN payments p
+    ON o.order_id = p.order_id
+LEFT JOIN reviews r
+    ON o.order_id = r.order_id
 LIMIT 5000;
 
--- FAST: Using INNER JOINs where relationships are guaranteed
-EXPLAIN ANALYZE
-SELECT 
-    o.order_id,
-    c.customer_unique_id,
-    oi.seller_id,
-    p.payment_value,
-    COALESCE(r.review_score, 0) as review_score
-FROM orders o
-INNER JOIN customers c ON o.customer_id = c.customer_id
-INNER JOIN order_items oi ON o.order_id = oi.order_id
-INNER JOIN payments p ON o.order_id = p.order_id
-LEFT JOIN reviews r ON o.order_id = r.order_id
-LIMIT 5000;
 
--- ============================================================================
--- 7. AGGREGATION OPTIMIZATION: Pre-filtering is Critical
--- ============================================================================
-/*
-RULE: Filter data BEFORE aggregation, not after.
-Use WHERE clause, not HAVING, whenever possible.
-*/
+-- 6. Filter row-level predicates in WHERE before aggregating
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT
+    seller_id,
+    COUNT(DISTINCT order_id) AS order_count,
+    ROUND(SUM(price)::numeric, 2) AS revenue
+FROM order_items
+WHERE price > 50
+GROUP BY seller_id
+HAVING SUM(price) > 10000;
 
--- SLOW: Aggregates all data then filters
-EXPLAIN ANALYZE
-SELECT 
-    oi.seller_id,
-    COUNT(DISTINCT oi.order_id) as order_count,
-    SUM(oi.price) as revenue
-FROM order_items oi
-GROUP BY oi.seller_id
-HAVING SUM(oi.price) > 10000;  -- Filtering AFTER aggregation
 
--- FAST: Filters before aggregation
-EXPLAIN ANALYZE
-SELECT 
-    oi.seller_id,
-    COUNT(DISTINCT oi.order_id) as order_count,
-    SUM(oi.price) as revenue
-FROM (
-    SELECT seller_id, order_id, price
-    FROM order_items
-    WHERE price > 50  -- Pre-filter to smaller dataset
-) oi
-GROUP BY oi.seller_id
-HAVING SUM(oi.price) > 10000;
-
--- ============================================================================
--- 8. COHORT ANALYSIS - OPTIMIZED
--- ============================================================================
-/*
-Cohort analysis can be expensive with naive implementations.
-This version uses efficient aggregation and indexing strategy.
-*/
-
-EXPLAIN ANALYZE
-WITH customer_first_purchase AS (
-    SELECT 
-        o.customer_id,
-        DATE_TRUNC('month', MIN(o.order_purchase_timestamp))::date as cohort_month
-    FROM orders o
-    GROUP BY o.customer_id
+-- 7. Cohort retention by calendar months since first order
+-- Uses true calendar month differences via age() rather than dividing day differences by 30.
+-- Note: Olist assigns a new customer_id per order; swap to customer_unique_id if you have a customer lookup.
+EXPLAIN (ANALYZE, BUFFERS)
+WITH first_orders AS (
+    SELECT
+        customer_id,
+        DATE_TRUNC('month', MIN(order_purchase_timestamp))::date AS cohort_month
+    FROM orders
+    GROUP BY customer_id
 ),
-customer_cohort_month AS (
-    SELECT 
-        cfp.customer_id,
-        cfp.cohort_month,
-        DATE_TRUNC('month', o.order_purchase_timestamp)::date as purchase_month,
-        (DATE_TRUNC('month', o.order_purchase_timestamp)::date - cfp.cohort_month) / 30 as months_since_first
-    FROM customer_first_purchase cfp
-    JOIN orders o ON cfp.customer_id = o.customer_id
+cohort_activity AS (
+    SELECT
+        fo.cohort_month,
+        DATE_TRUNC('month', o.order_purchase_timestamp)::date AS purchase_month,
+        (
+            EXTRACT(YEAR FROM age(DATE_TRUNC('month', o.order_purchase_timestamp), fo.cohort_month)) * 12
+            + EXTRACT(MONTH FROM age(DATE_TRUNC('month', o.order_purchase_timestamp), fo.cohort_month))
+        )::int AS months_since_first,
+        o.customer_id
+    FROM first_orders fo
+    JOIN orders o
+        ON fo.customer_id = o.customer_id
+    WHERE fo.cohort_month >= DATE '2016-09-01'
 )
-SELECT 
+SELECT
     cohort_month,
     months_since_first,
-    COUNT(DISTINCT customer_id) as active_customers
-FROM customer_cohort_month
-WHERE months_since_first >= 0 
-  AND months_since_first <= 24
-  AND cohort_month >= '2016-09-01'
+    COUNT(DISTINCT customer_id) AS active_customers
+FROM cohort_activity
+WHERE months_since_first BETWEEN 0 AND 24
 GROUP BY cohort_month, months_since_first
 ORDER BY cohort_month, months_since_first;
 
--- ============================================================================
--- 9. SELLER PERFORMANCE - OPTIMIZED WITH COMPOSITE METRICS
--- ============================================================================
-/*
-Real product analytics queries compute multiple metrics simultaneously.
-This version minimizes table scans.
-*/
 
-EXPLAIN ANALYZE
-WITH seller_metrics AS (
-    SELECT 
+-- 8. Seller composite scorecard (deduplicated to seller-order grain)
+EXPLAIN (ANALYZE, BUFFERS)
+WITH order_review_summary AS (
+    SELECT
+        order_id,
+        AVG(review_score::numeric) AS avg_score,
+        COUNT(review_score) AS review_cnt
+    FROM reviews
+    GROUP BY order_id
+),
+seller_order_level AS (
+    SELECT
         oi.seller_id,
-        COUNT(DISTINCT oi.order_id) as total_orders,
-        SUM(oi.price) as total_revenue,
-        ROUND(AVG(r.review_score)::numeric, 2) as avg_rating,
-        COUNT(r.review_score) as review_count,
-        ROUND(
-            SUM(CASE 
-                WHEN o.order_delivered_customer_date <= o.order_estimated_delivery_date 
-                THEN 1 ELSE 0 
-            END)::numeric * 100 / NULLIF(COUNT(*), 0), 2
-        ) as on_time_delivery_pct
+        o.order_id,
+        SUM(oi.price) AS order_revenue,
+        ors.avg_score,
+        ors.review_cnt,
+        CASE
+            WHEN o.order_delivered_customer_date <= o.order_estimated_delivery_date THEN 1
+            ELSE 0
+        END AS is_on_time
     FROM order_items oi
-    JOIN orders o ON oi.order_id = o.order_id
-    LEFT JOIN reviews r ON oi.order_id = r.order_id
+    JOIN orders o
+        ON oi.order_id = o.order_id
+    LEFT JOIN order_review_summary ors
+        ON o.order_id = ors.order_id
     WHERE o.order_delivered_customer_date IS NOT NULL
-    GROUP BY oi.seller_id
+    GROUP BY
+        oi.seller_id,
+        o.order_id,
+        ors.avg_score,
+        ors.review_cnt,
+        o.order_delivered_customer_date,
+        o.order_estimated_delivery_date
+),
+seller_summary AS (
+    SELECT
+        seller_id,
+        COUNT(*) AS total_orders,
+        SUM(order_revenue) AS total_revenue,
+        SUM(avg_score * review_cnt) / NULLIF(SUM(review_cnt), 0) AS avg_rating,
+        SUM(review_cnt) AS review_count,
+        AVG(is_on_time::numeric) * 100.0 AS on_time_delivery_pct
+    FROM seller_order_level
+    GROUP BY seller_id
+    HAVING COUNT(*) >= 20
 )
-SELECT 
+SELECT
     seller_id,
     total_orders,
-    ROUND(total_revenue::numeric, 2) as total_revenue,
-    avg_rating,
+    ROUND(total_revenue::numeric, 2) AS total_revenue,
+    ROUND(avg_rating::numeric, 2) AS avg_rating,
     review_count,
-    on_time_delivery_pct,
-    -- Composite score for ranking
+    ROUND(on_time_delivery_pct::numeric, 2) AS on_time_delivery_pct,
     ROUND(
-        (COALESCE(avg_rating, 0) / 5.0 * 40) +  -- Rating weight: 40%
-        (COALESCE(on_time_delivery_pct, 0) / 100 * 40) +  -- On-time: 40%
-        (LEAST(review_count::numeric / 100, 1) * 20)  -- Review count: 20%
-    , 2) as quality_score
-FROM seller_metrics
-WHERE total_orders >= 20  -- Filter after aggregation for known threshold
+        (
+            (COALESCE(avg_rating, 0) / 5.0 * 40.0)
+            + (COALESCE(on_time_delivery_pct, 0) / 100.0 * 40.0)
+            + (LEAST(COALESCE(review_count, 0)::numeric / 100.0, 1.0) * 20.0)
+        )::numeric,
+        2
+    ) AS quality_score
+FROM seller_summary
 ORDER BY quality_score DESC
 LIMIT 50;
 
--- ============================================================================
--- 10. IDENTIFY SLOW QUERIES IN YOUR SYSTEM
--- ============================================================================
-/*
-To find which queries are running slow on your database,
-use this query (requires pg_stat_statements extension):
-*/
 
--- Enable extension first:
+-- 9. Slow query lookup (requires pg_stat_statements extension)
 -- CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
-
--- Then query slow queries:
-SELECT 
+SELECT
     query,
     calls,
-    total_time,
-    mean_time,
-    max_time,
-    stddev_time
+    ROUND(total_exec_time::numeric, 2) AS total_exec_time_ms,
+    ROUND(mean_exec_time::numeric, 2) AS mean_exec_time_ms,
+    ROUND(max_exec_time::numeric, 2) AS max_exec_time_ms
 FROM pg_stat_statements
-WHERE query NOT LIKE '%pg_stat%'
-ORDER BY mean_time DESC
+WHERE query NOT ILIKE '%pg_stat_statements%'
+ORDER BY mean_exec_time DESC
 LIMIT 15;
 
--- ============================================================================
--- 11. QUERY EXECUTION PLAN ANALYSIS
--- ============================================================================
-/*
-EXPLAIN ANALYZE output key metrics:
 
-- Seq Scan: Reading entire table (slow)
-- Index Scan: Using index (fast) ✓
-- Hash Join: Fast join for unordered data
-- Nested Loop: Slow join, avoid when possible
-- Execution Time: Total milliseconds
-- Buffers: Memory pages read (lower is better)
-
-GOOD PLAN indicators:
-✓ Uses indexes (Index Scan, Index Only Scan)
-✓ Low execution time (<100ms for analytical queries)
-✓ No sequential scans on large tables
-✓ Reasonable number of rows (not inflated by bad joins)
-*/
-
--- ============================================================================
--- 12. MATERIALIZED VIEW FOR FREQUENTLY USED AGGREGATIONS
--- ============================================================================
-/*
-For dashboards and reports that run frequently,
-consider materializing aggregations.
-*/
-
--- Create materialized view (one-time)
+-- 10. Materialized view for daily seller rollups
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_daily_seller_metrics AS
-SELECT 
-    DATE(o.order_purchase_timestamp) as sale_date,
+WITH order_ratings AS (
+    SELECT
+        order_id,
+        AVG(review_score::numeric) AS avg_order_rating,
+        COUNT(review_score) AS review_rows
+    FROM reviews
+    GROUP BY order_id
+)
+SELECT
+    o.order_purchase_timestamp::date AS sale_date,
     oi.seller_id,
-    COUNT(DISTINCT oi.order_id) as daily_orders,
-    SUM(oi.price) as daily_revenue,
-    ROUND(AVG(r.review_score)::numeric, 2) as daily_avg_rating
+    COUNT(DISTINCT oi.order_id) AS daily_orders,
+    ROUND(SUM(oi.price)::numeric, 2) AS daily_revenue,
+    ROUND((SUM(orr.avg_order_rating * orr.review_rows) / NULLIF(SUM(orr.review_rows), 0))::numeric, 2) AS daily_avg_rating
 FROM order_items oi
-JOIN orders o ON oi.order_id = o.order_id
-LEFT JOIN reviews r ON oi.order_id = r.order_id
-GROUP BY DATE(o.order_purchase_timestamp), oi.seller_id;
+JOIN orders o
+    ON oi.order_id = o.order_id
+LEFT JOIN order_ratings orr
+    ON oi.order_id = orr.order_id
+GROUP BY o.order_purchase_timestamp::date, oi.seller_id;
 
--- Create index on materialized view for faster queries
-CREATE INDEX IF NOT EXISTS idx_mv_seller_date 
-ON mv_daily_seller_metrics(seller_id, sale_date);
+CREATE INDEX IF NOT EXISTS idx_mv_daily_seller_metrics_seller_date
+    ON mv_daily_seller_metrics (seller_id, sale_date);
 
--- Query runs much faster now (already aggregated)
-SELECT 
-    sale_date,
-    seller_id,
-    daily_orders,
-    daily_revenue
-FROM mv_daily_seller_metrics
-WHERE seller_id = 123  -- Using index
-ORDER BY sale_date DESC;
-
--- Refresh materialized view when data updates
 -- REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_seller_metrics;
 
--- ============================================================================
--- 13. PARTITION STRATEGY FOR VERY LARGE TABLES
--- ============================================================================
-/*
-For datasets growing beyond 100M rows, consider table partitioning.
-Partitioning by date ranges improves query performance dramatically.
-*/
 
+-- 11. Range partitioning example for large timestamped tables
+-- In PostgreSQL, declarative RANGE partitioning on a timestamp column works directly with
+-- timestamp range predicates (e.g., >= '2017-01-01' and < '2018-01-01') for partition pruning.
 /*
--- Example: Partition orders by month (after creation)
 CREATE TABLE orders_partitioned (
-    order_id VARCHAR(32),
-    customer_id INTEGER,
-    order_status VARCHAR(10),
-    order_purchase_timestamp TIMESTAMP,
-    ...
-) PARTITION BY RANGE (EXTRACT(YEAR FROM order_purchase_timestamp));
+    order_id text NOT NULL,
+    customer_id text NOT NULL,
+    order_status text,
+    order_purchase_timestamp timestamp NOT NULL
+) PARTITION BY RANGE (order_purchase_timestamp);
 
 CREATE TABLE orders_2016 PARTITION OF orders_partitioned
-    FOR VALUES FROM (2016) TO (2017);
-    
+    FOR VALUES FROM ('2016-01-01 00:00:00') TO ('2017-01-01 00:00:00');
+
 CREATE TABLE orders_2017 PARTITION OF orders_partitioned
-    FOR VALUES FROM (2017) TO (2018);
-
--- Queries now automatically scan only relevant partitions
-EXPLAIN (ANALYZE) SELECT * FROM orders_partitioned 
-WHERE order_purchase_timestamp >= '2017-01-01';
--- Will only scan orders_2017 partition
-*/
-
--- ============================================================================
--- PERFORMANCE SUMMARY & RECOMMENDATIONS
--- ============================================================================
-/*
-OPTIMIZATION CHECKLIST:
-
-✓ Indexes created on frequently filtered columns
-✓ Composite indexes on common filter combinations
-✓ Use INNER JOIN over LEFT JOIN when possible
-✓ Filter data BEFORE aggregation (WHERE, not HAVING)
-✓ Window functions use appropriate frame specifications
-✓ CTEs for readability, but verify optimizer plan
-✓ Date filtering uses timestamps with indexes
-✓ Materialized views for frequently run reports
-✓ EXPLAIN ANALYZE used to verify plans before production
-
-EXPECTED IMPROVEMENTS:
-- Complex queries: 30-50% faster
-- Aggregations: 40-60% faster
-- Dashboard queries: 70-80% faster (with materialized views)
-
-For production systems, monitor with pg_stat_statements and
-adjust indexes based on actual usage patterns.
+    FOR VALUES FROM ('2017-01-01 00:00:00') TO ('2018-01-01 00:00:00');
 */
