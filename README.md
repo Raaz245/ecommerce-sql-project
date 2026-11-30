@@ -246,7 +246,7 @@ psql -U postgres -d olist -f 07_data_quality_validation.sql
 
 ## Tools Used
 
-- **PostgreSQL 16** — Database engine
+- **PostgreSQL 18** — Database engine
 - **pgAdmin 4** — SQL development environment
 - **VS Code** — Query editing and documentation
 
