@@ -1,153 +1,164 @@
--- ============================================================
--- FILE: 04_advanced_window_functions.sql
--- PROJECT: E-Commerce Sales Intelligence System
--- DESCRIPTION: Advanced SQL — Window Functions, CTEs, time-series
--- AUTHOR: Shivam Yadav (Raaz245)
--- NOTE: This file demonstrates FAANG-level SQL patterns
--- ============================================================
+/*
+ * Window Functions, Time Series & Ranking Queries
+ * Dataset: Brazilian E-Commerce (Olist)
+ */
 
-
--- ─────────────────────────────────────────
--- SECTION E: WINDOW FUNCTIONS & ADVANCED SQL
--- ─────────────────────────────────────────
-
--- E1: Month-over-Month Revenue Growth %
--- Business Use: Track business momentum — are we growing or declining?
--- Technique: LAG() window function over time-ordered partition
-SELECT 
-    year,
-    month,
+-- 1. Month-over-month payment volume and % change
+WITH monthly_payments AS (
+    SELECT
+        DATE_TRUNC('month', o.order_purchase_timestamp)::date AS order_month,
+        ROUND(SUM(p.payment_value)::numeric, 2) AS monthly_revenue
+    FROM orders o
+    JOIN payments p
+        ON o.order_id = p.order_id
+    GROUP BY 1
+)
+SELECT
+    order_month,
     monthly_revenue,
-    LAG(monthly_revenue) OVER (ORDER BY year, month)     AS prev_month_revenue,
+    LAG(monthly_revenue) OVER (ORDER BY order_month) AS prev_month_revenue,
     ROUND(
-        ((monthly_revenue - LAG(monthly_revenue) OVER (ORDER BY year, month))
-        / NULLIF(LAG(monthly_revenue) OVER (ORDER BY year, month), 0) * 100)::numeric
-    , 2)                                                  AS mom_growth_pct
-FROM (
-    SELECT 
-        EXTRACT(YEAR  FROM o.order_purchase_timestamp) AS year,
-        EXTRACT(MONTH FROM o.order_purchase_timestamp) AS month,
-        ROUND(SUM(p.payment_value)::numeric, 2)        AS monthly_revenue
-    FROM orders   o
-    JOIN payments p ON o.order_id = p.order_id
-    GROUP BY year, month
-) monthly_data
-ORDER BY year, month;
+        (
+            (monthly_revenue - LAG(monthly_revenue) OVER (ORDER BY order_month))
+            / NULLIF(LAG(monthly_revenue) OVER (ORDER BY order_month), 0)
+            * 100
+        )::numeric,
+        2
+    ) AS mom_growth_pct
+FROM monthly_payments
+ORDER BY order_month;
 
 
--- E2: Cumulative Revenue (Running Total)
--- Business Use: Track when business crossed key revenue milestones
--- Technique: SUM() as window function with ORDER BY
-SELECT 
-    EXTRACT(YEAR  FROM o.order_purchase_timestamp) AS year,
-    EXTRACT(MONTH FROM o.order_purchase_timestamp) AS month,
-    ROUND(SUM(p.payment_value)::numeric, 2)         AS monthly_revenue,
-    ROUND(SUM(SUM(p.payment_value)) OVER (
-        ORDER BY 
-            EXTRACT(YEAR  FROM o.order_purchase_timestamp),
-            EXTRACT(MONTH FROM o.order_purchase_timestamp)
-    )::numeric, 2)                                  AS cumulative_revenue
-FROM orders   o
-JOIN payments p ON o.order_id = p.order_id
-GROUP BY year, month
-ORDER BY year, month;
+-- 2. Cumulative revenue over time
+WITH monthly_payments AS (
+    SELECT
+        DATE_TRUNC('month', o.order_purchase_timestamp)::date AS order_month,
+        ROUND(SUM(p.payment_value)::numeric, 2) AS monthly_revenue
+    FROM orders o
+    JOIN payments p
+        ON o.order_id = p.order_id
+    GROUP BY 1
+)
+SELECT
+    order_month,
+    monthly_revenue,
+    ROUND(
+        SUM(monthly_revenue) OVER (ORDER BY order_month ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::numeric,
+        2
+    ) AS cumulative_revenue
+FROM monthly_payments
+ORDER BY order_month;
 
 
--- E3: Product Category Revenue Ranking
--- Business Use: Official leaderboard for category performance
--- Technique: RANK() — tied values get same rank with gap after
-SELECT 
-    pr.product_category,
-    ROUND(SUM(p.payment_value)::numeric, 2)              AS total_revenue,
-    COUNT(DISTINCT oi.order_id)                          AS total_orders,
-    RANK() OVER (ORDER BY SUM(p.payment_value) DESC)     AS revenue_rank
-FROM order_items oi
-JOIN products pr ON oi.product_id = pr.product_id
-JOIN payments p  ON oi.order_id   = p.order_id
-GROUP BY pr.product_category
-ORDER BY revenue_rank;
+-- 3. Product category revenue ranking (order payments deduplicated to avoid multi-item inflation)
+WITH order_payment_totals AS (
+    SELECT
+        order_id,
+        SUM(payment_value) AS order_total
+    FROM payments
+    GROUP BY order_id
+),
+category_totals AS (
+    SELECT
+        pr.product_category,
+        ROUND(SUM(opt.order_total)::numeric, 2) AS total_revenue,
+        COUNT(DISTINCT oi.order_id) AS total_orders
+    FROM order_items oi
+    JOIN products pr
+        ON oi.product_id = pr.product_id
+    JOIN order_payment_totals opt
+        ON oi.order_id = opt.order_id
+    GROUP BY pr.product_category
+)
+SELECT
+    product_category,
+    total_revenue,
+    total_orders,
+    RANK() OVER (ORDER BY total_revenue DESC) AS revenue_rank
+FROM category_totals
+ORDER BY revenue_rank, product_category;
 
 
--- E4: Customer Spending Percentile
--- Business Use: Top 1%, top 10% customer segmentation for VIP programs
--- Technique: DENSE_RANK() + NTILE() for percentile buckets
+-- 4. Customer spending rank and percentile buckets
 WITH customer_spending AS (
-    SELECT 
+    SELECT
         c.customer_unique_id,
         ROUND(SUM(p.payment_value)::numeric, 2) AS total_spent
     FROM customers c
-    JOIN orders   o ON c.customer_id = o.customer_id
-    JOIN payments p ON o.order_id    = p.order_id
+    JOIN orders o
+        ON c.customer_id = o.customer_id
+    JOIN payments p
+        ON o.order_id = p.order_id
     GROUP BY c.customer_unique_id
 )
-SELECT 
+SELECT
     customer_unique_id,
     total_spent,
-    DENSE_RANK() OVER (ORDER BY total_spent DESC)    AS spending_rank,
-    NTILE(100)   OVER (ORDER BY total_spent DESC)    AS spending_percentile
+    DENSE_RANK() OVER (ORDER BY total_spent DESC) AS spending_rank,
+    NTILE(100) OVER (ORDER BY total_spent DESC) AS spending_percentile
 FROM customer_spending
 ORDER BY total_spent DESC
 LIMIT 20;
 
 
--- E5: Delivery Performance — Actual vs Promised
--- Business Use: SLA compliance tracking
--- Technique: Date subtraction + CASE WHEN classification
-SELECT 
-    CASE 
-        WHEN actual_days <= estimated_days - 5 THEN 'Delivered Very Early'
-        WHEN actual_days <= estimated_days     THEN 'On Time'
-        WHEN actual_days <= estimated_days + 3 THEN 'Slightly Late'
-        ELSE 'Significantly Late'
-    END                        AS delivery_status,
-    COUNT(*)                   AS total_orders,
-    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) AS percentage
-FROM (
-    SELECT 
-        EXTRACT(DAY FROM (order_delivered_customer_date - order_purchase_timestamp)) AS actual_days,
-        EXTRACT(DAY FROM (order_estimated_delivery_date  - order_purchase_timestamp)) AS estimated_days
+-- 5. Actual vs. estimated delivery performance
+WITH delivery_windows AS (
+    SELECT
+        EXTRACT(EPOCH FROM (order_delivered_customer_date - order_purchase_timestamp)) / 86400.0 AS actual_days,
+        EXTRACT(EPOCH FROM (order_estimated_delivery_date - order_purchase_timestamp)) / 86400.0 AS estimated_days
     FROM orders
     WHERE order_delivered_customer_date IS NOT NULL
       AND order_estimated_delivery_date IS NOT NULL
-) delivery_data
+),
+classified_orders AS (
+    SELECT
+        CASE
+            WHEN actual_days <= estimated_days - 5 THEN 'Delivered Very Early'
+            WHEN actual_days <= estimated_days THEN 'On Time'
+            WHEN actual_days <= estimated_days + 3 THEN 'Slightly Late'
+            ELSE 'Significantly Late'
+        END AS delivery_status
+    FROM delivery_windows
+)
+SELECT
+    delivery_status,
+    COUNT(*) AS total_orders,
+    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) AS pct_of_orders
+FROM classified_orders
 GROUP BY delivery_status
 ORDER BY total_orders DESC;
 
 
--- E6: Review Score Distribution with % Share
--- Business Use: Overall platform quality health check
--- Technique: Window function for percentage without subquery
-SELECT 
+-- 6. Review score distribution and share
+SELECT
     review_score,
-    COUNT(*)                                            AS total_reviews,
-    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) AS percentage
+    COUNT(*) AS total_reviews,
+    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) AS pct_of_reviews
 FROM reviews
 GROUP BY review_score
 ORDER BY review_score DESC;
 
 
--- E7: Top Seller per Product Category
--- Business Use: Find the dominant seller in each category
--- Technique: CTE + RANK() — classic interview pattern
-WITH category_seller_revenue AS (
-    SELECT 
+-- 7. Top seller per product category by gross item sales
+WITH category_seller_sales AS (
+    SELECT
         pr.product_category,
         oi.seller_id,
-        ROUND(SUM(oi.price)::numeric, 2) AS seller_revenue
+        ROUND(SUM(oi.price)::numeric, 2) AS seller_revenue,
+        RANK() OVER (
+            PARTITION BY pr.product_category
+            ORDER BY SUM(oi.price) DESC
+        ) AS category_rank
     FROM order_items oi
-    JOIN products pr ON oi.product_id = pr.product_id
+    JOIN products pr
+        ON oi.product_id = pr.product_id
     GROUP BY pr.product_category, oi.seller_id
-),
-ranked AS (
-    SELECT 
-        product_category,
-        seller_id,
-        seller_revenue,
-        RANK() OVER (PARTITION BY product_category ORDER BY seller_revenue DESC) AS rnk
-    FROM category_seller_revenue
 )
-SELECT product_category, seller_id, seller_revenue
-FROM ranked
-WHERE rnk = 1
+SELECT
+    product_category,
+    seller_id,
+    seller_revenue
+FROM category_seller_sales
+WHERE category_rank = 1
 ORDER BY seller_revenue DESC
 LIMIT 15;
