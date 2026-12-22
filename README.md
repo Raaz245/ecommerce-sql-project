@@ -1,1 +1,2 @@
-# The e commerce sql project 
+AN e-commererce sql project
+
