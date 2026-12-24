@@ -70,6 +70,46 @@ The dataset contains information across multiple tables covering customers, orde
 10. Power BI Dashboard
 11. Business Insights & Recommendations
 
+
+
+
+
+
+
+#### 1. Exploratory Data Analysis (EDA)
+
+**Status: Completed**
+
+Started by exploring the Olist dataset to understand its structure, size, distributions, and general patterns before moving into business analysis.
+
+The exploration covered:
+
+- **Dataset Overview:** Examined record counts across tables, dataset date range, and table structures.
+- **Data Distribution:** Analysed order statuses, payment methods, review scores, product categories, and customer distribution across states and cities.
+- **Numerical Exploration:** Investigated product prices, freight values, and payment values using minimum, maximum, average, median, and standard deviation.
+- **Temporal Exploration:** Explored yearly, monthly, and day-of-week order patterns.
+
+**Outcome:** Developed an initial understanding of the dataset and identified areas for deeper business investigation.
+
+---
+
+## 2. Data Quality Assessment
+
+**Status: Completed**
+
+After exploring the dataset, I performed data quality checks to identify potential issues that could affect the accuracy of further analysis.
+
+The assessment covered:
+
+- **Duplicate Records:** Checked duplicate identifiers across major tables.
+- **Primary Key Integrity:** Checked for missing primary identifiers.
+- **Missing Values:** Identified NULL values in important analytical columns across customers, orders, products, sellers, payments, and reviews.
+- **Referential Integrity:** Checked relationships between related tables to identify orphan records.
+- **Numerical Validation:** Investigated negative prices, freight values, payment values, invalid review scores, and payment instalments.
+- **Date Consistency:** Checked order timestamps for inconsistent date sequences.
+
+**Outcome:** Established an initial understanding of data quality and identified potential issues that need consideration during further analysis.
+
 ## Project Structure
 
 ```text
