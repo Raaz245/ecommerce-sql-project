@@ -127,7 +127,7 @@ count(*) - count(product_weight_g) as null_records,
 round(min(product_weight_g):: numeric, 2) as minimum_weight_g,
 round(max(product_weight_g):: numeric, 2)as maximum_weight_g,
 ROUND(AVG(product_weight_g)::NUMERIC, 2) AS average_weight_g,
-ROUND(PERCENTILE_CONT(0.5)WITHIN GROUP (ORDER BY product_weight_g)::NUMERIC, ) AS median_weight_g,
+ROUND(PERCENTILE_CONT(0.5)WITHIN GROUP (ORDER BY product_weight_g)::NUMERIC, 2) AS median_weight_g,
 ROUND(STDDEV(product_weight_g)::NUMERIC, 2) AS standard_deviation_g
 FROM products;
 
