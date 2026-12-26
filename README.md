@@ -24,7 +24,7 @@ SQL analysis of the Olist Brazilian E-Commerce dataset (2016–2018) using Postg
 
 ## 1. Exploratory Data Analysis
 
-Queries: [`01_exploratory_analysis.sql`](01_exploratory_analysis.sql)
+Queries: [`01__Exploratory data analysis.sql`](01__Exploratory%20data%20analysis.sql)
 
 The data covers 99,441 orders from September 2016 to October 2018.
 
@@ -61,7 +61,7 @@ The data covers 99,441 orders from September 2016 to October 2018.
 
 ## 2. Data Quality Checks
 
-Queries: [`02_data_quality.sql`](02_data_quality.sql)
+Queries: [`02__Data Quality.sql`](02__Data%20Quality.sql)
 
 | Check | Result | Note for analysis |
 |---|---|---|
@@ -87,9 +87,8 @@ Queries: [`02_data_quality.sql`](02_data_quality.sql)
 
 ```text
 ecommerce-sql-project/
-├── images/
-├── 01_exploratory_analysis.sql
-├── 02_data_quality.sql
+├── 01__Exploratory data analysis.sql
+├── 02__Data Quality.sql
 └── README.md
 ```
 
