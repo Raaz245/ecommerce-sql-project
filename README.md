@@ -30,7 +30,8 @@ The data covers 99,441 orders from September 2016 to October 2018.
 
 ### Order trend
 
-![Monthly orders](images/monthly_orders.png)
+<img width="1300" height="520" alt="monthly_orders" src="https://github.com/user-attachments/assets/151aa4a8-fd65-4b61-b430-9a9d0577a94f" />
+
 
 - Orders grew through 2017 and peaked in November. **So what:** check daily orders for a Black Friday effect, and plan seller and delivery capacity for November.
 - Monday is the busiest day (16,196 orders) and Saturday the quietest (10,887). **So what:** test campaign timing around this pattern.
@@ -53,7 +54,8 @@ The data covers 99,441 orders from September 2016 to October 2018.
 
 ### Reviews
 
-![Review scores](images/review_scores.png)
+<img width="910" height="520" alt="review_scores" src="https://github.com/user-attachments/assets/c608b776-7962-4a1b-90c8-7c8500e15c8c" />
+
 
 - 11.5% of reviews score 1. **So what:** find out what these orders have in common, starting with delivery delays.
 
